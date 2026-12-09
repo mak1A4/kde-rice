@@ -5,11 +5,13 @@
 // KWin clips a window's surface to the radius, not its decoration: a title
 // bar KWin draws keeps the corners the decoration gives it.
 //
-// With kde-rice's Breeze as the decoration (kwin/decoration/breeze), a window that draws
-// its own title bar and has square corners is given KWin's shadow-only
-// decoration (Plasma 6.8's, which kde-rice's Breeze declares it draws): the
-// corners, and Breeze's shadow and outline in place of the window's own
-// shadow, which the corners would cut off, and no title bar.
+// With kde-rice's Breeze as the decoration (kwin/decoration/breeze), any
+// opaque window that draws its own title bar is given KWin's shadow-only
+// decoration (Plasma 6.8's, which kde-rice's Breeze declares it draws):
+// kde-rice's corners, and Breeze's shadow and outline in place of the
+// window's own shadow (which KWin's corner clipping cuts off), and no title
+// bar. Fully transparent surfaces (empty opaque region) are left alone so
+// frameless overlays are not given a shadow box.
 //
 // Windows tiled together have no corners where they meet, and no shadow
 // there either, so that they look like one: this works out which sides of
@@ -44,7 +46,6 @@
 #include <QTimer>
 
 #include <cmath>
-#include <optional>
 
 using namespace KWin;
 
@@ -142,36 +143,16 @@ private:
             || buffer.right() > frame.right() + 0.5 || buffer.bottom() > frame.bottom() + 0.5;
     }
 
-    // Whether the window fills its corners. It says so itself, with the part
-    // of its surface it calls opaque; nothing, if it calls no part so.
-    static std::optional<bool> squareCorners(const Window *window)
+    // Whether the window has an opaque body (not a transparent overlay or
+    // not yet committed).
+    static bool hasOpaqueBody(const Window *window)
     {
         const SurfaceInterface *surface = window->surface();
-        if (!surface) {
-            return std::nullopt;
+        if (!surface || surface->opaque().isEmpty()) {
+            return false;
         }
-        const RegionF opaque = surface->opaque();
-        const RectF buffer = window->bufferGeometry();
-        const RectF client = window->clientGeometry().translated(-buffer.x(), -buffer.y());
-        if (opaque.isEmpty() || client.width() < 8 || client.height() < 8) {
-            return std::nullopt;
-        }
-        // Looked at a little inside each corner: Chromium leaves a pixel
-        // around its window out of the region, and a window with corners of
-        // its own leaves out more than that.
-        const qreal inset = 2;
-        const QPointF corners[] = {
-            QPointF(client.left() + inset, client.top() + inset),
-            QPointF(client.right() - inset - 1, client.top() + inset),
-            QPointF(client.left() + inset, client.bottom() - inset - 1),
-            QPointF(client.right() - inset - 1, client.bottom() - inset - 1),
-        };
-        for (const QPointF &corner : corners) {
-            if (opaque.contains(RectF(corner, QSizeF(1, 1)))) {
-                return true;
-            }
-        }
-        return false;
+        const RectF client = window->clientGeometry();
+        return client.width() >= 8 && client.height() >= 8;
     }
 
     static bool framed(const Window *window)
@@ -187,9 +168,8 @@ private:
         }
     }
 
-    // The shadow-only decoration, for a window with a title bar of its own
-    // and square corners; taken away again when it has corners (or the
-    // decoration is no longer kde-rice's).
+    // The shadow-only decoration, for any opaque window with a title bar of
+    // its own; taken away again when the decoration is no longer kde-rice's.
     void frame(Window *window) const
     {
         if (!window->inherits("KWin::XdgToplevelWindow")) {
@@ -202,22 +182,13 @@ private:
         if (window->isFullScreen()) {
             return;
         }
-        // While it's resized by hand, the window's buffer and the region it
-        // calls opaque come one after the other, and a buffer of the new size
-        // with the region of the old one looks as if its corners were round:
-        // the decoration would go and come back on every step, its shadow
-        // flickering. Looked at again once it's let go.
-        if (window->isInteractiveResize()) {
-            return;
-        }
         const bool isFramed = framed(window);
-        // the application asked for KWin's title bar
+        // the application asked for KWin's title bar (or a window rule gave it one)
         if (!isFramed && (window->decoration() || window->nextDecoration())) {
             return;
         }
-        const std::optional<bool> square = squareCorners(window);
-        if (square.has_value()) {
-            setFramed(window, *square);
+        if (hasOpaqueBody(window)) {
+            setFramed(window, true);
         }
     }
 
@@ -317,8 +288,6 @@ private:
         connect(window, &Window::fullScreenChanged, this, update);
         connect(window, &Window::frameGeometryChanged, this, update);
         connect(window, &Window::bufferGeometryChanged, this, update);
-        // what a resize by hand left undecided (see frame())
-        connect(window, &Window::interactiveMoveResizeFinished, this, update);
         // and which windows are joined, looked at again
         const auto join = [this] {
             m_join.start();
